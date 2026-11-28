@@ -640,29 +640,13 @@ Section Machine.
           end.
     End RetSentryInst.
 
-    (* TODO: This might be needed for ECall; or can we move ECall to normal instruction decode? *)
-    Section ExnInst.
-      Variable exnInst: UserContext -> EXNInfo.
-
-      Definition FuncExn :=
-        forall rf pcc m1 m2,
-          ReachableMemSame m1 m2 (pcc :: capsOfRf rf) ->
-          let exn1 := exnInst (Build_UserThreadState rf pcc, m1) in
-          let exn2 := exnInst (Build_UserThreadState rf pcc, m2) in
-          exn1 = exn2.
-
-      Definition WfExnInst := forall rf pcc mem,
-          let exn := exnInst (Build_UserThreadState rf pcc, mem) in
-          let caps := pcc :: capsOfRf rf in
-          FuncExn.
-    End ExnInst.
-
+    (* ECall and similar instructions that always raise an exception are
+       Inst_General instructions whose result is always Exn. *)
     Inductive Inst :=
     | Inst_General generalInst (wf: WfGeneralInst generalInst)
     | Inst_Call (srcReg: RegIdx) (optLink: option RegIdx) (instLen: nat) callSentryInst
                 (wf: WfCallSentryInst callSentryInst srcReg optLink instLen)
-    | Inst_Ret (srcReg: RegIdx) retSentryInst (wf: WfRetSentryInst retSentryInst srcReg)
-    | Inst_Exn exnInst (wf: WfExnInst exnInst).
+    | Inst_Ret (srcReg: RegIdx) retSentryInst (wf: WfRetSentryInst retSentryInst srcReg).
 
     (* WIP *)
     Abbreviation ThreadIdx := nat (only parsing).
@@ -726,8 +710,6 @@ Section Machine.
                   (((Build_UserThreadState rf pcc', mem), (sts, ints')), Ev_Ret pcc' rf ints')
               | Exn e => exceptionState e
               end
-          | Inst_Exn exnInst wf =>
-              exceptionState (exnInst uc)
           end.
 
         Definition fetchAddrsInBounds := Subset (fetchAddrs mem pcc.(capCursor)) pcc.(capAddrs)
@@ -748,9 +730,6 @@ Section Machine.
            machine_curThreadId := tid
         |}.
 
-      (* TODO: Can we just have a single MachineStep constructor,
-         where if interrupts are disabled, the thread has to match the previous step's?
-         Would such a change create a problem when it comes to implementing the thread switcher? *)
       Inductive SameThreadStep : Machine -> Machine -> Event -> Prop :=
       | SameThreadStepOk :
         forall m1 m2 ev

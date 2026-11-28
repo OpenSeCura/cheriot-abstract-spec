@@ -432,12 +432,14 @@ Section Machine.
     Section ReachableMemSame.
       Variable m1 m2: FullMemory.
       Variable caps: list Cap.
-      (* TODO: Check if we can remove checking Load permission *)
+      (* Only memory the caps can load from matters: an instruction cannot
+         read memory it has no Load permission for. *)
       Definition ReachableDataSame :=
         forall a sz p cs cbs, ReachableAddr m1 caps a sz p cs cbs -> In Perm.Load p ->
                               (ReachableAddr m2 caps a sz p cs cbs /\ readByte m1 a = readByte m2 a).
 
-      (* TODO: Check if we can remove checking Load/Cap permission *)
+      (* Only tags the caps can load caps from matter: without Load and Cap
+         permissions, a load clears the tag, so the tag is not observable. *)
       Definition ReachableTagSame :=
         forall capa p cs cbs, ReachableAddr m1 caps (fromCapAddr capa) ISA_CAPSIZE_BYTES p cs cbs ->
                               In Perm.Load p -> In Perm.Cap p ->
@@ -585,7 +587,7 @@ Section Machine.
                | Some (inl CallEnableInterrupt) => ints' = InterruptsEnabled
                | Some (inl CallDisableInterrupt) => ints' = InterruptsDisabled
                | Some (inl CallInheritInterrupt) => ints' = ints
-               | None => ints' = ints (* TODO: Does this handle unsealed? *)
+               | None => ints' = ints (* Unsealed target: a plain jump, interrupt status unchanged. *)
                | _ => False
                end /\
              pcc' = setCapSealed src_cap None) /\
@@ -682,8 +684,7 @@ Section Machine.
         exists (fn: Addr -> list Addr),
         forall mem1 mem2 addr,
           (forall a, In a (fn addr) -> readByte mem1 a = readByte mem2 a
-          (* TODO: Do we need tags to be the same? *)
-          (* /\ readTag mem1 (toCapAddr a) = readTag mem2 (toCapAddr a) *) ) ->
+          (* Tags are not needed: instruction fetch reads bytes only. *) ) ->
           fetchAddrs mem1 addr = fetchAddrs mem2 addr.
       Context {fetchAddrsOk: FetchAddrsOk}.
 

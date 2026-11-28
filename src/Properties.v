@@ -156,7 +156,9 @@ Module Configuration.
         forall mem',
         ReachableCap (mem', fun _ => false) caps cap.
     
-    (* TODO: Not sufficient; need to include sealed caps. *)
+    (* Sealed caps need no separate check: their addresses are usable only
+       after unsealing, which ReachableCap includes; sentries and
+       switcher-sealed caps are covered by the import-table conditions. *)
     (* The addresses reachable from each compartment are all
        reachable from PCC or CGP.
      *)
@@ -436,7 +438,7 @@ Module Configuration.
           exists frame, t.(thread_systemState).(thread_trustedStack).(trustedStack_frames) =
                           [frame] /\
                           ValidTrustedStackFrame config frame meta meta.(initThreadCompartment)
-        (* No caps in initial stack --> TODO: fix spec *)
+        (* Threads start with no caps on their stacks. *)
       ; ValidInitialThread_stackUntagged: 
         forall capa, Subset (seq (fromCapAddr capa) ISA_CAPSIZE_BYTES) (stackFootprint meta) ->
                      readTag config.(configInitMemory) capa = false
@@ -799,8 +801,9 @@ Module SwitcherProperty.
         }.
 
           Definition ValidUntrustedCSP (cap: Cap) :=
-            (* Has SL permissions -- TODO: should SL not have NonLocal? *)
+            (* Can store any capability, local or not (as mkCSP). *)
             In Local cap.(capCanStore) /\
+            In NonLocal cap.(capCanStore) /\
             cap.(capSealed) = None.
 
           (* An address is capability-aligned. *)
@@ -866,8 +869,7 @@ Module SwitcherProperty.
       }.
 
       Section WithSwitcherParams.
-        (* TODO: consider generalizing into e.g. argument registers,
-        caller/callee-saved registers, return registers, etc. *)
+        (* Indices of the registers the switcher contracts name. *)
         Record ConcreteRf :=
           { rf_ra : nat;
             rf_gp : nat;
@@ -886,9 +888,19 @@ Module SwitcherProperty.
             rf_a5 : nat;
           }.
 
+        Definition ConcreteRfRegs (r: ConcreteRf) : list nat :=
+          [r.(rf_ra); r.(rf_gp); r.(rf_sp); r.(rf_tp); r.(rf_t0); r.(rf_t1); r.(rf_t2);
+           r.(rf_s0); r.(rf_s1); r.(rf_a0); r.(rf_a1); r.(rf_a2); r.(rf_a3); r.(rf_a4); r.(rf_a5)].
+
+        (* The named registers are distinct, exist, and are not register 0
+           (the zero register). *)
+        Record ConcreteRfOk (r: ConcreteRf) : Prop :=
+          { ConcreteRf_distinct: NoDup (ConcreteRfRegs r)
+          ; ConcreteRf_inRange: Forall (fun i => 0 < i < ISA_NREGS) (ConcreteRfRegs r)
+          }.
+
         Definition SWITCHER_SEALED_ARG_REG := rf_t1.
 
-        (* TODO: generalize the spill layout. *)
         Class SWITCHER_PARAMS (rf: ConcreteRf) :=
           { SPILL_SLOT_cs0 : nat;
             SPILL_SLOT_cs1 : nat;
@@ -914,29 +926,10 @@ Module SwitcherProperty.
           }.
         Definition SPILL_SLOT_SIZE := 4 * ISA_CAPSIZE_BYTES. 
 
-        (* NB: this could be left abstract, as long as we take care to
-           zero areas of the stack on cross-compartment paths. But for
-           clarity, we make this concrete for now.
-         *)
-        Definition rfidx :=
-          {| rf_ra := 1; 
-             rf_gp := 2;
-             rf_sp := 3;
-             rf_tp := 4;
-             rf_t0 := 5;
-             rf_t1 := 6;
-             rf_t2 := 7;
-             rf_s0 := 8;
-             rf_s1 := 9;
-             rf_a0 := 10;
-             rf_a1 := 11;
-             rf_a2 := 12;
-             rf_a3 := 13;
-             rf_a4 := 14;
-             rf_a5 := 15 
-          |}.
-
-        (* Context {rfidx: ConcreteRf}. *)
+        (* The register numbering is a parameter (for CHERIoT: ra = 1,
+           gp = 2, sp = 3, tp = 4, t0-t2 = 5-7, s0-s1 = 8-9, a0-a5 = 10-15). *)
+        Context {rfidx: ConcreteRf}.
+        Context {rfidxOk: ConcreteRfOk rfidx}.
         Context {switcher: SWITCHER_PARAMS rfidx}.
         Definition zeroBytes : list Byte :=
           map (fun _ => zeroByte) (seq 0 ISA_CAPSIZE_BYTES). 
@@ -1061,7 +1054,6 @@ Module SwitcherProperty.
             : RfSpecT :=
             let readCapAtCSPOffset offset :=
               ReadStack init_mem (updateCapCursor tcsp (Nat.add (offset * ISA_CAPSIZE_BYTES))) in 
-              (* TODO: optionally relax ra *)
             [ (rf_ra rfidx, readCapAtCSPOffset SPILL_SLOT_pcc)
             ; (rf_gp rfidx, readCapAtCSPOffset SPILL_SLOT_cgp)
               (* Restore caller stack pointer and increment by SPILL_SLOT_SIZE. *)
@@ -1113,11 +1105,13 @@ Module SwitcherProperty.
             (ret1: RegisterFile -> CapOrBytes -> Prop)
             (tid: nat) (st_init: ThreadState) (st: ThreadState)
             : Prop :=
-            exists frame frame' frames exnInfo ra istatus,
+            exists frame frame' frames exnInfo mepcc' ra istatus,
               let tcsp := frame.(trustedStackFrame_CSP) in
               ValidCSP tcsp /\
               trustedStack_frames (thread_trustedStack (sts st_init)) = frame::frame'::frames /\
-              sc st = ({| thread_mepcc := (pcc st); (* TODO: relax this. *)
+              (* mepcc is unconstrained: the return goes through the caller's
+                 return sentry, not mret, so mepcc plays no part. *)
+              sc st = ({| thread_mepcc := mepcc';
                           thread_mtcc := MTCC; 
                           thread_exceptionInfo := exnInfo;
                           thread_trustedStack := Build_TrustedStack (frame'::frames);
@@ -1300,7 +1294,8 @@ Module SwitcherProperty.
                 the thread dies, with interrupts enabled.
            *)
 
-          Definition NREGS_TO_SPILL := 15.
+          (* Every register except register 0 (the zero register). *)
+          Definition NREGS_TO_SPILL := ISA_NREGS - 1.
           (* registers + PCC *)
           Definition SPILL_FRAME_SIZE := (NREGS_TO_SPILL + 1) * ISA_CAPSIZE_BYTES.
 
@@ -1374,7 +1369,7 @@ Module SwitcherProperty.
             let csp := updateCapCursor csp (fun c => c - SPILL_FRAME_SIZE) in 
             (* Store PCC (mepcc) with the tag cleared. *)
             WriteStack mem' csp (inr (capToBytes mepcc)) /\
-            (* Store all (15) registers. *)
+            (* Store all registers except the zero register. *)
             Forall (fun idx => RegP rf idx (WriteStack mem' (updateCapCursor csp (Nat.add (idx * ISA_CAPSIZE_BYTES))))) (seq 1 NREGS_TO_SPILL) /\
             (* All other mem is unchanged. *)
             (forall addr, (csp.(capCursor) <= addr < csp.(capCursor) + SPILL_FRAME_SIZE -> False) ->

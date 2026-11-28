@@ -482,7 +482,7 @@ Section Machine.
           | _, _ => False
           end.
 
-      (* TODO: We might need some provable predicates on all ExnInfo as well
+      (* We might need some provable predicates on all ExnInfo as well
          (for instance, if NO_EXEC_PERMISSION, then MEPCC tag would still be valid) *)
       Definition WfNormalInst := forall rf pcc mem,
           ValidRf rf ->

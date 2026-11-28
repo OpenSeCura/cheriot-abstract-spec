@@ -75,7 +75,8 @@ Module Configuration.
         initThreadTrustedStackCapacity: nat
     }.
 
-    (* TODO: MMIO *)
+    (* TODO (MMIO): model MMIO and shared objects, in compartments and in
+       address provenance (uniqueInitialProvenance). *)
     Record Compartment := {
         compartmentPCC: Cap; (* Code and read-only data, including import entries *)
         compartmentCGP: option Cap; (* If None, then this compartment is a library. *)
@@ -342,7 +343,7 @@ Module Configuration.
     Record GlobalInvariant (config: Config) (m: Machine) : Prop :=
     { Inv_curThread: m.(machine_curThreadId) < length m.(machine_threads)
     ; Inv_threads : Forall2 ThreadInv config.(configThreads) m.(machine_threads)
-    (* ; Inv_mem: GlobalMemInvariants config m.(machine_memory) *) (* TODO: prove these *)
+    (* ; Inv_mem: GlobalMemInvariants config m.(machine_memory) *) (* not yet proved *)
     }.
 
     (* Based on the initial configuration, we can statically determine
@@ -691,7 +692,6 @@ Module Configuration.
     Context {machineTypeParams: MachineTypeParams}.
     Context {capEncodeDecode: CapEncodeDecode}.
 
-    (* TODO: add MMIO and shared objects *)
     Lemma uniqueInitialProvenance:
       forall config addr prov1 prov2,
         WFConfig config ->
@@ -852,7 +852,7 @@ Module SwitcherProperty.
         mkUnsealedPCC (switcherFootprint config)
           config.(configSwitcher).(Switcher_AddrOf_error_handler_return). 
 
-      (* TODO: move these under Configuration and prove they are inductively preserved. *)
+      (* Not yet proved to be inductively preserved (and could move under Configuration). *)
       Record UserModeInvariants (meta: InitialThreadMetadata) (t: Thread) : Prop :=
       { UserInv_MTCC : t.(thread_systemState).(thread_mtcc) = MTCC
       ; UserInv_TrustedStack : ValidTrustedStack config t.(thread_systemState).(thread_trustedStack)
@@ -1090,7 +1090,7 @@ Module SwitcherProperty.
            * register file values, other than return values in ret0 and ret1.
            * Notably, stack zeroing is based on the trusted stack csp.
            * 
-           * TODO: CSR_MSHWM 
+           * TODO (MSHWM): use CSR_MSHWM to zero only the used part of the stack.
            *)
           Definition Post_UnwindStackBase
             (ret0: RegisterFile -> CapOrBytes -> Prop)
@@ -1490,9 +1490,14 @@ Module SwitcherProperty.
                                tid init st)
               init.
 
-        (* TODO: lift thread-local property to machine. This should
-           hold because the switcher only operates on its register
-           file, thread-local stack, and read-only memory.
+        (* TODO (proofs):
+           - Lift the thread-local switcher contracts to the machine. This
+             should hold because the switcher only operates on its register
+             file, thread-local stack, and read-only memory.
+           - Prove the global memory invariants (Inv_mem in GlobalInvariant).
+           - Prove UserModeInvariants inductively preserved (and move them
+             under Configuration).
+           - WfNormalInst (Spec.v) may need provable predicates on ExnInfo.
          *)
         End ExceptionHandler.
 
@@ -1506,10 +1511,14 @@ Module SwitcherProperty.
           ; ERPre_Invariant: ExceptionReturn_Invariant tid st st
           }.
                              
-          (* (* Why does the code use the CSP from the argument rather than the trusted CSP? *) *)
-          (* (* TODO!!!: needs interrupts disabled to install context; can read globals *) *)
+          (* TODO (install context): an error handler resuming the faulting
+             code is not modelled; the sketch below is commented out. Open
+             points: installing the context needs interrupts disabled and can
+             read globals; it needs a trusted-stack spill frame; the
+             untrusted-csp check below does not match the current switcher;
+             and the code uses the csp from the argument rather than the
+             trusted csp. *)
           (* (* a0 = 0: argument is zero *) *)
-          (* (* TODO: need to add trusted stack spill frame *) *)
           (* Definition ExceptionEntry_PostInstallContext *)
           (*   (tid: nat) (st_init: ThreadState) (st: ThreadState) : Prop := *)
           (*   (* Precondition *) *)
@@ -1528,7 +1537,7 @@ Module SwitcherProperty.
           (*      (* mem is unchanged *) *)
           (*      mem st = mem st_init /\ *)
           (*      (* csp is untrusted *) *)
-          (*      ValidUntrustedCSP cspCap /\ (* TODO!!! not true in current switcher. *) *)
+          (*      ValidUntrustedCSP cspCap /\ *)
           (*      (* pcc is compartment PCC set to address of mepcc stored on stack *) *)
           (*      (exists mepcc, readMemTagCapOk (mem st_init) cspCap mepcc /\ *)
           (*                pcc st = setCapCursor compartment.(compartmentPCC) (capCursorOfCapOrBytes mepcc)) /\ *)

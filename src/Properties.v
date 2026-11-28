@@ -70,7 +70,9 @@ Module Configuration.
         (* initThreadEntryPoint: Addr; *)
         (* initThreadRf : RegisterFile; *)
         initThreadCSP: Cap;
-        initThreadCompartment: nat
+        initThreadCompartment: nat;
+        (* Maximum number of frames on this thread's trusted stack. *)
+        initThreadTrustedStackCapacity: nat
     }.
 
     (* TODO: MMIO *)
@@ -237,6 +239,10 @@ Module Configuration.
         (* All sealed data caps were declared in import tables. *) 
       ; WFCompartment_SwitcherSealedCaps: SwitcherSealedCapsOnlyFromImportTables config.(configSwitcher).(Switcher_key) config.(configInitMemory) c
       ; WFCompartment_ImportEntries: forall entry, In entry c.(compartmentImports) -> WFImportEntry config entry
+        (* At most one error handler of each kind (stackful, stackless). *)
+      ; WFCompartment_ErrorHandlers: forall h1 h2,
+          In h1 c.(compartmentErrorHandlers) -> In h2 c.(compartmentErrorHandlers) ->
+          h1.(errorHandlerType) = h2.(errorHandlerType) -> h1 = h2
         (* Valid sealing/unsealing caps *) 
       ; WFCompartment_SealingCaps: Forall ValidSealingCap c.(compartmentSealingCaps)
       ; (* No one has access to seal with the switcher's key *)
@@ -435,6 +441,8 @@ Module Configuration.
         forall capa, Subset (seq (fromCapAddr capa) ISA_CAPSIZE_BYTES) (stackFootprint meta) ->
                      readTag config.(configInitMemory) capa = false
       ; ValidInitialCSP: ValidCSP meta.(initThreadCSP)
+        (* The trusted stack's capacity covers at least the initial frame. *)
+      ; ValidInitialThread_trustedStackCapacity: 1 <= meta.(initThreadTrustedStackCapacity)
       }.
 
     Definition mkUnsealedPCC (addrs: list Addr) (cursor: Addr) := 
@@ -784,6 +792,10 @@ Module SwitcherProperty.
             In Local cap.(capCanStore) /\
             cap.(capSealed) = None.
 
+          (* An address is capability-aligned. *)
+          Definition CapAligned (a: Addr) : Prop :=
+            fromCapAddr (toCapAddr a) = a.
+
           (* Assumes Local and Store permissions are checked elsewhere *)
           Definition WriteStack (mem: FullMemory) (authCap: Cap) (v: CapOrBytes) :=
             (* Addresses are authorized. *)
@@ -875,6 +887,13 @@ Module SwitcherProperty.
             zeroByte: Byte;
             compartmentFailValue: list Byte;
             notEnoughStackValue: list Byte;
+            notEnoughTrustedStackValue: list Byte;
+            (* A frame's error handler runs only while its error counter is below this. *)
+            MAX_ERROR_COUNT: nat;
+            (* Exception info reported to the caller's error handler for a malformed call. *)
+            badCallCSPExnInfo: ExnInfo;
+            badCallReturnAddrExnInfo: ExnInfo;
+            badCallTargetExnInfo: ExnInfo;
             exnDecode: ExnInfo -> (Bytes * Bytes) (* mcause * mtval *);
             capCursorOfBytes: Bytes -> Addr
           }.
@@ -1118,6 +1137,20 @@ Module SwitcherProperty.
               (fun rf_init v => RegP rf_init (rf_a1 rfidx) (eq v))
               tid st_init st.
 
+          (* An unwind (or return) into the caller is possible: there is a
+             frame below the top one, and the top frame's spill area holds
+             a return sentry to return through. Otherwise the thread can
+             only die. *)
+          Definition UnwindPossible (st_init: ThreadState) : Prop :=
+            exists frame frame' frames baseAddr ra istatus,
+              let tcsp := frame.(trustedStackFrame_CSP) in
+              trustedStack_frames (thread_trustedStack (sts st_init)) = frame::frame'::frames /\
+              ValidCSP tcsp /\
+              BaseAddr tcsp baseAddr /\
+              (forall addr, baseAddr <= addr < tcsp.(capCursor) + SPILL_SLOT_SIZE -> In addr tcsp.(capAddrs)) /\
+              ReadStack (mem st_init) (updateCapCursor tcsp (Nat.add (SPILL_SLOT_pcc * ISA_CAPSIZE_BYTES))) (inl ra) /\
+              returnSentryInterruptStatus ra = Some istatus.
+
           Definition ThreadDead (st: ThreadState) :=
             (sts st).(thread_alive) = ThreadDead.
 
@@ -1193,13 +1226,14 @@ Module SwitcherProperty.
                stack's register spill context. To enable interrupts, we
                probably want to use mscratchc and a disjoint spill
                context.
-             - The current implementation reads/writes from an
-               untrusted csp that might point to globals.
-             - TODO: Here, we assume we checked the integrity of the csp.
+             - The stackful handler is used only if the untrusted csp
+               can hold its save frame on the thread's own stack
+               (StackfulSpillOk); otherwise the stackless handler.
 
-             If the switcher returns back to user mode after an exception, then either:
-             1) There was an error handler on the topmost frame and
-                the PCC points to the error handler's entrypoint.
+             The outcome is fixed by the state at entry (see HandleFault):
+             1) The topmost frame's compartment has a usable error handler
+                (stackful preferred, error counter below MAX_ERROR_COUNT),
+                and the PCC points to the error handler's entrypoint.
                 Register file: 
                 - ra: backwards sentry to switcher's error handler return.
                 - gp: pristine target compartment cgp, as pointed to
@@ -1207,8 +1241,10 @@ Module SwitcherProperty.
                 - sp:
                   - stackless: target compartment stack pointer at
                     time of invocation (as stored in the trusted
-                    stack), from base to tcsp's cursor. Address is set to tcsp's base.
-                    -> NB!!: this means a compartment can regain stack caps after an exception!.
+                    stack), from base to tcsp's cursor. Address is set as
+                    for a callee on entry, so the handler gets a fresh stack.
+                    -> NB!!: the region is not zeroed, so a compartment can
+                       regain its own stack caps after an exception.
                   - stackful: untrusted CSP, validated to be on the
                     stack, with a register spill frame below.
                 - a0,a1,a2:
@@ -1232,9 +1268,9 @@ Module SwitcherProperty.
                 TrustedStack: increment error counter of topmost frame.
                 Interrupt status: enabled.
 
-             2) An error handler does not exist and we are not the
-                bottommost frame. We unwind the stack and return to the
-                previous caller.
+             2) No usable error handler, and there is a caller to unwind
+                into (UnwindPossible). We unwind the stack and return to
+                the previous caller.
                 - Zero the stack
                 - Pop a frame from the trusted stack, leaving registers
                   in the state expected by the caller of a
@@ -1245,8 +1281,8 @@ Module SwitcherProperty.
                   + s1 := csp[SPILL_SLOT_cs1]
                   + a0 = -ECOMPARTMENTFAIL
                   + other registers are zero
-             3) An error handler does not exist and we are at the bottommost frame.
-                - Exit the thread? TODO.
+             3) No usable error handler and no caller to unwind into:
+                the thread dies, with interrupts enabled.
            *)
 
           Definition NREGS_TO_SPILL := 15.
@@ -1259,7 +1295,7 @@ Module SwitcherProperty.
             (exnInfo: ExnInfo)
             : RfSpecT :=
             (* Make space for the register save frame on the stack. *)
-            let newCSP := updateCapCursor csp (Nat.sub SPILL_FRAME_SIZE) in 
+            let newCSP := updateCapCursor csp (fun c => c - SPILL_FRAME_SIZE) in 
             [ (rf_ra rfidx, eq (inl errorHandlerReturnCap))
               ; (rf_gp rfidx, eq (inl cgp))
               ; (rf_sp rfidx, eq (inl newCSP))
@@ -1295,16 +1331,16 @@ Module SwitcherProperty.
             (compartment: Compartment)
             (exnInfo: ExnInfo)
             (rf: RegisterFile) :=
-            exists cgp base, compartment.(compartmentCGP) = Some cgp /\
-            BaseAddr frame.(trustedStackFrame_CSP) base /\
+            exists cgp, compartment.(compartmentCGP) = Some cgp /\
             let tcsp := frame.(trustedStackFrame_CSP) in
             let newCSP :=
               (* Only keep permissions for addresses below the tcsp's
               cursor, which should point to the callee's topmost stack
-              address at time of call. *)
-              setCapCursor (updateCapAddrs tcsp (filter (Nat.ltb tcsp.(capCursor))))
-                           base in 
-            RfSpec (ExceptionEntry_PostRf_Stackless tcsp cgp exnInfo) rf
+              address at time of call. The cursor is placed as for a
+              callee on entry (postCompartmentCallCSP): a fresh stack. *)
+              setCapCursor (updateCapAddrs tcsp (filter (fun a => Nat.ltb a tcsp.(capCursor))))
+                           (tcsp.(capCursor) - STACK_ENTRY_RESERVED_SPACE) in 
+            RfSpec (ExceptionEntry_PostRf_Stackless newCSP cgp exnInfo) rf
                    (fun _ => eq (inr zeroBytes)).
 
           (* Error handler PCCs are created by incrementing the compartment's PCC by an offset. *)
@@ -1320,7 +1356,7 @@ Module SwitcherProperty.
             (* Cap is on the stack and has store permissions. *)
             ValidUntrustedCSP csp /\
             (* Decrement the untrusted csp by SPILL_FRAME_SIZE *)
-            let csp := updateCapCursor csp (Nat.sub SPILL_FRAME_SIZE) in 
+            let csp := updateCapCursor csp (fun c => c - SPILL_FRAME_SIZE) in 
             (* Store PCC (mepcc) with the tag cleared. *)
             WriteStack mem' csp (inr (capToBytes mepcc)) /\
             (* Store all (15) registers. *)
@@ -1337,15 +1373,16 @@ Module SwitcherProperty.
             |}.
  
           Definition ExceptionEntry_Post_Stackful
+            (exnInfo: ExnInfo) (faultPCC: Cap)
             (tid: nat) (st_init: ThreadState) (st: ThreadState) : Prop :=
-            exists exnInfo' frame frames compartment mem' csp,
+            exists frame frames compartment mem' csp,
              (* Untrusted csp is a cap *)
              RegP (rf st_init) (rf_sp rfidx) (eq (inl csp)) /\
              trustedStack_frames (thread_trustedStack (sts st_init)) = frame::frames /\
              (* Enable interrupts *) 
-             sc st = ({| thread_mepcc := mepcc st_init;
+             sc st = ({| thread_mepcc := faultPCC;
                          thread_mtcc := MTCC;
-                         thread_exceptionInfo := exnInfo';
+                         thread_exceptionInfo := exnInfo;
                          thread_trustedStack := Build_TrustedStack ((increment_errorCounter frame)::frames);
                          thread_alive := thread_alive (sts st_init)
                       |}, InterruptsEnabled) /\
@@ -1359,12 +1396,13 @@ Module SwitcherProperty.
 
           (* Note that this does not use the untrusted csp. *)
           Definition ExceptionEntry_Post_Stackless
+            (exnInfo: ExnInfo) (faultPCC: Cap)
             (tid: nat) (st_init: ThreadState) (st: ThreadState) : Prop :=
-            exists exnInfo' frame frames compartment mem',
+            exists frame frames compartment mem',
              trustedStack_frames (thread_trustedStack (sts st_init)) = frame::frames /\
-             sc st = ({| thread_mepcc := mepcc st_init;
+             sc st = ({| thread_mepcc := faultPCC;
                          thread_mtcc := MTCC;
-                         thread_exceptionInfo := exnInfo';
+                         thread_exceptionInfo := exnInfo;
                          thread_trustedStack := Build_TrustedStack ((increment_errorCounter frame)::frames);
                          thread_alive := thread_alive (sts st_init) 
                       |}, InterruptsEnabled) /\
@@ -1373,12 +1411,58 @@ Module SwitcherProperty.
              (ValidErrorHandlerPCC Stackless compartment (pcc st)) /\
              (ExceptionEntry_PostRfSpec_Stackless frame compartment (sts st).(thread_exceptionInfo)) (rf st).
      
+          (* The top frame's compartment has an error handler of this kind,
+             and the frame's error counter is below the limit. *)
+          Definition HandlerAvailable (kind: handlerType) (st_init: ThreadState) : Prop :=
+            exists frame frames compartment offset,
+              trustedStack_frames (thread_trustedStack (sts st_init)) = frame::frames /\
+              LookupExportTableCompartment config frame.(trustedStackFrame_calleeExportTable) = Some compartment /\
+              In (Build_ErrorHandler offset kind) compartment.(compartmentErrorHandlers) /\
+              frame.(trustedStackFrame_errorCounter) < MAX_ERROR_COUNT.
+
+          (* The untrusted csp can hold the stackful handler's register save
+             frame: it can store caps, is aligned, and the save frame below
+             its cursor lies within its bounds and on the thread's own stack. *)
+          Definition StackfulSpillOk (tid: nat) (csp: Cap) : Prop :=
+            ValidUntrustedCSP csp /\
+            In Perm.Store csp.(capPerms) /\
+            In Perm.Cap csp.(capPerms) /\
+            CapAligned csp.(capCursor) /\
+            SPILL_FRAME_SIZE <= csp.(capCursor) /\
+            (forall a, csp.(capCursor) - SPILL_FRAME_SIZE <= a < csp.(capCursor) ->
+                       In a csp.(capAddrs) /\ AddrInStack config tid a).
+
+          Definition StackfulHandlerUsable (tid: nat) (st_init: ThreadState) : Prop :=
+            HandlerAvailable Stackful st_init /\
+            exists csp, RegP (rf st_init) (rf_sp rfidx) (eq (inl csp)) /\ StackfulSpillOk tid csp.
+
+          Definition StacklessHandlerUsable (st_init: ThreadState) : Prop :=
+            HandlerAvailable Stackless st_init.
+
+          (* No handler can take the fault, so the switcher unwinds (or, if
+             that is impossible, the thread dies). *)
+          Definition NoUsableHandler (tid: nat) (st_init: ThreadState) : Prop :=
+            ~ StackfulHandlerUsable tid st_init /\ ~ StacklessHandlerUsable st_init.
+
+          (* A fault in the thread's current compartment (the top frame's),
+             reporting exnInfo with faulting PCC faultPCC. In order:
+             - the stackful handler, if there is one and the csp can hold its save frame;
+             - otherwise the stackless handler, if there is one;
+             - otherwise unwind into the caller;
+             - otherwise (top level, or no return sentry to return through) the thread dies.
+             Handlers are skipped once the frame's error counter reaches MAX_ERROR_COUNT. *)
+          Definition HandleFault (exnInfo: ExnInfo) (faultPCC: Cap)
+            (tid: nat) (st_init: ThreadState) (st: ThreadState) : Prop :=
+            (StackfulHandlerUsable tid st_init /\
+               ExceptionEntry_Post_Stackful exnInfo faultPCC tid st_init st) \/
+            (~ StackfulHandlerUsable tid st_init /\ StacklessHandlerUsable st_init /\
+               ExceptionEntry_Post_Stackless exnInfo faultPCC tid st_init st) \/
+            (NoUsableHandler tid st_init /\ Post_UnwindStackForced tid st_init st) \/
+            (NoUsableHandler tid st_init /\ ~ UnwindPossible st_init /\ ThreadDeadOk st).
+
           Record ExceptionEntry_Post (tid: nat) (st_init: ThreadState) (st: ThreadState) : Prop :=
             { EEPost_Mode: ~(InSystemMode st)
-            ; EEPost_Cases: ExceptionEntry_Post_Stackful tid st_init st
-                            \/ ExceptionEntry_Post_Stackless tid st_init st
-                            \/ Post_UnwindStackForced tid st_init st
-                            \/ ThreadDeadOk st
+            ; EEPost_Cases: HandleFault (thread_exceptionInfo (sts st_init)) (mepcc st_init) tid st_init st
             ; EEPost_OnlyStackChanged: NonStackMemPreserved config tid (mem st_init) (mem st)
             }.
   
@@ -1398,7 +1482,9 @@ Module SwitcherProperty.
                  (* Ending 1 *)
                  (~(InSystemMode st) /\ ExceptionEntry_Post tid init st) \/
                  (* Ending 2 *)
-                 ChainedReturn Post_UnwindStackForced tid init st)
+                 ChainedReturn (fun tid st_init st => NoUsableHandler tid st_init /\
+                                                      Post_UnwindStackForced tid st_init st)
+                               tid init st)
               init.
 
         (* TODO: lift thread-local property to machine. This should
@@ -1458,7 +1544,7 @@ Module SwitcherProperty.
                *)
                (* ExceptionEntry_PostInstallContext tid st_init st \/ *)
                 Post_UnwindStackForced tid st_init st \/
-                  ThreadDeadOk st
+                  (~ UnwindPossible st_init /\ ThreadDeadOk st)
             ; ERPost_OnlyStackChanged: NonStackMemPreserved config tid (mem st_init) (mem st)
             }.
 
@@ -1511,20 +1597,55 @@ Module SwitcherProperty.
             ; (rf_t0 rfidx, ZeroArg numArgs 6 init_rf (rf_t0 rfidx))
             ].
 
-          (* An address is capability-aligned. *)
-          Definition CapAligned (a: Addr) : Prop :=
-            fromCapAddr (toCapAddr a) = a.
+          (* The caller's csp is a valid, aligned csp (so the spill slots
+             sit exactly at their capability-aligned addresses). *)
+          Definition CallCSPOk (init_csp: Cap) : Prop :=
+            ValidCSP init_csp /\ CapAligned init_csp.(capCursor).
 
-          (* A call needs room below the caller's csp for the spill slots
-             and the callee's reserved space, all within the caller's stack
-             (no underflow of the cursor arithmetic below), and an aligned
-             csp so the spill slots sit exactly at their capability-aligned
-             addresses. *)
-          Definition CallStackRoomOk (init_csp: Cap) : Prop :=
-            let needed := SPILL_SLOT_SIZE + STACK_ENTRY_RESERVED_SPACE in
-            CapAligned init_csp.(capCursor) /\
+          (* There is room below the caller's csp for the spill slots, the
+             reserved space, and the callee's declared stack size, all within
+             the caller's stack (so the cursor arithmetic does not underflow). *)
+          Definition CallStackRoomOk (init_csp: Cap) (entry: ExportEntry) : Prop :=
+            let needed := SPILL_SLOT_SIZE + STACK_ENTRY_RESERVED_SPACE + entry.(exportEntryStackSize) in
             needed <= init_csp.(capCursor) /\
             Subset (seq (init_csp.(capCursor) - needed) needed) init_csp.(capAddrs).
+
+          (* Checks on the caller's state at entry to the call path. *)
+          Definition CallCSPValid (st_init: ThreadState) : Prop :=
+            exists csp, RegP (rf st_init) (rf_sp rfidx) (eq (inl csp)) /\ CallCSPOk csp.
+
+          Definition CallReturnAddrValid (st_init: ThreadState) : Prop :=
+            exists ra istatus, RegP (rf st_init) (rf_ra rfidx) (eq (inl ra)) /\
+                               returnSentryInterruptStatus ra = Some istatus.
+
+          (* t1 holds a cap sealed with the switcher's key that points to an
+             export entry of a (non-library) compartment. *)
+          Definition CallTarget (st_init: ThreadState) (compartment: Compartment) (entry: ExportEntry) : Prop :=
+            exists sealed,
+              RegP (rf st_init) (SWITCHER_SEALED_ARG_REG rfidx) (eq (inl sealed)) /\
+              sealed.(capSealed) = Some (inr config.(configSwitcher).(Switcher_key)) /\
+              LookupExportTableCompartmentAndEntry config (setCapSealed sealed None) = Some (compartment, entry) /\
+              compartment.(compartmentCGP) <> None.
+
+          Definition CallTargetValid (st_init: ThreadState) : Prop :=
+            exists compartment entry, CallTarget st_init compartment entry.
+
+          (* The call is well formed: everything that is the caller's own
+             responsibility is in order. *)
+          Definition CallWellFormed (st_init: ThreadState) : Prop :=
+            CallCSPValid st_init /\ CallReturnAddrValid st_init /\ CallTargetValid st_init.
+
+          Definition CallStackRoomAvailable (st_init: ThreadState) : Prop :=
+            exists csp compartment entry,
+              RegP (rf st_init) (rf_sp rfidx) (eq (inl csp)) /\
+              CallTarget st_init compartment entry /\
+              CallStackRoomOk csp entry.
+
+          Definition TrustedStackRoomAvailable (tid: nat) (st_init: ThreadState) : Prop :=
+            exists meta,
+              nth_error config.(configThreads) tid = Some meta /\
+              length (trustedStack_frames (thread_trustedStack (sts st_init))) <
+                meta.(initThreadTrustedStackCapacity).
 
           (* Alternatively, could define in terms of restricting the initial csp. *)
           Definition postCompartmentCallCSP (init_csp: Cap) (newTop: Addr): Cap :=
@@ -1550,7 +1671,8 @@ Module SwitcherProperty.
                 This implies that:
                 - initial csp was a valid csp.
                 - initial t1 points to sealed export table entry.
-                - there was enough stack space, and the csp was aligned (CallStackRoomOk).
+                - the csp was valid and aligned, and ra is a return sentry.
+                - there was enough stack space (CallStackRoomOk) and trusted-stack space.
 
                 The switcher will:
                 - Spill the pcc/cgp/s0/s1 below where the csp points.
@@ -1593,9 +1715,14 @@ Module SwitcherProperty.
             (exists sealedCapToExportTable compartment entry exnInfo' init_csp,
               (* The initial csp is a valid csp. *)
               RegP (rf st_init) (rf_sp rfidx) (eq (inl init_csp)) /\
-              ValidCSP init_csp /\
-              (* There is room on the stack and the csp is aligned. *)
-              CallStackRoomOk init_csp /\
+              CallCSPOk init_csp /\
+              (* The caller's ra is a return sentry. *)
+              CallReturnAddrValid st_init /\
+              (* There is room on the stack and on the trusted stack. *)
+              CallStackRoomOk init_csp entry /\
+              TrustedStackRoomAvailable tid st_init /\
+              (* The callee is not a library. *)
+              compartment.(compartmentCGP) <> None /\
               (* Initially, t1 contains a cap sealed with the
                  switcher's key that points to an export table entry. *)
               (RegP (rf st_init) (SWITCHER_SEALED_ARG_REG rfidx) (eq (inl sealedCapToExportTable))) /\ 
@@ -1631,15 +1758,17 @@ Module SwitcherProperty.
               compartmentCallMemOk init_csp newTCSP (rf st_init) csp' (mem st_init) (mem st)).
 
           Definition CCall_PostRf_NotEnoughStack
+            (errVal: list Byte)
             (rf_init: RegisterFile)
             : RfSpecT :=
-            [ (rf_a0 rfidx, eq (inr notEnoughStackValue))
+            [ (rf_a0 rfidx, eq (inr errVal))
             ; (rf_a1 rfidx, eq (inr zeroBytes))
             ].
 
           (* Trusted stack is not changed. Return to the caller through
              its return sentry in ra, which sets the interrupt status. *)
           Definition CCall_Post_NotEnoughStack
+            (errVal: list Byte)
             (tid: nat) (st_init: ThreadState) (st: ThreadState) : Prop :=
             (exists exnInfo' ra istatus,
               sc st = ({| thread_mepcc := mepcc st_init;
@@ -1657,15 +1786,37 @@ Module SwitcherProperty.
             (* Rf: unchanged, other than return values. We could relax
                this to say other registers are all caller-reachable caps
                or values. *)
-            RfSpec (CCall_PostRf_NotEnoughStack (rf st_init)) (rf st)
+            RfSpec (CCall_PostRf_NotEnoughStack errVal (rf st_init)) (rf st)
                    (fun idx v => RegP (rf st_init) idx (eq v)).
 
+          (* A malformed call is a fault in the caller (the top frame's
+             compartment), handled like any other fault, reporting which
+             check failed. The faulting PCC is the switcher's call entry,
+             where the fault is detected. *)
+          Definition CallFault (tid: nat) (st_init: ThreadState) (st: ThreadState) : Prop :=
+            (~ CallCSPValid st_init /\
+               HandleFault badCallCSPExnInfo (pcc st_init) tid st_init st) \/
+            (CallCSPValid st_init /\ ~ CallReturnAddrValid st_init /\
+               HandleFault badCallReturnAddrExnInfo (pcc st_init) tid st_init st) \/
+            (CallCSPValid st_init /\ CallReturnAddrValid st_init /\ ~ CallTargetValid st_init /\
+               HandleFault badCallTargetExnInfo (pcc st_init) tid st_init st).
+
+          (* A malformed call that no handler can take: unwind the caller. *)
+          Definition CallFaultUnwinds (tid: nat) (st_init: ThreadState) : Prop :=
+            ~ CallWellFormed st_init /\ NoUsableHandler tid st_init.
+
+          (* In order: a malformed call faults in the caller; otherwise
+             too little stack or trusted stack returns an error to the
+             caller; otherwise the call succeeds. *)
           Record CompartmentCall_Post (tid: nat) (st_init: ThreadState) (st: ThreadState) : Prop :=
           { CCPost_Mode: ~(InSystemMode st)
           ; CCPost_Cases: CCall_Post_Ok tid st_init st \/
-                          CCall_Post_NotEnoughStack tid st_init st \/
-                          Post_UnwindStackForced tid st_init st \/
-                          ThreadDeadOk st
+                          (CallWellFormed st_init /\ ~ CallStackRoomAvailable st_init /\
+                             CCall_Post_NotEnoughStack notEnoughStackValue tid st_init st) \/
+                          (CallWellFormed st_init /\ CallStackRoomAvailable st_init /\
+                             ~ TrustedStackRoomAvailable tid st_init /\
+                             CCall_Post_NotEnoughStack notEnoughTrustedStackValue tid st_init st) \/
+                          CallFault tid st_init st
           ; CCPost_OnlyStackChanged: NonStackMemPreserved config tid (mem st_init) (mem st)
           }.
 
@@ -1679,7 +1830,9 @@ Module SwitcherProperty.
                  (* Ending 1 *)
                  (~(InSystemMode st) /\ CompartmentCall_Post tid init st) \/
                  (* Ending 2 *)
-                 ChainedReturn Post_UnwindStackForced tid init st)
+                 ChainedReturn (fun tid st_init st => CallFaultUnwinds tid st_init /\
+                                                      Post_UnwindStackForced tid st_init st)
+                               tid init st)
               init.
 
         End CompartmentCall.
@@ -1703,7 +1856,7 @@ Module SwitcherProperty.
           Record CompartmentReturn_Post (tid: nat) (st_init: ThreadState) (st: ThreadState) : Prop :=
           { CRetPost_Mode: ~(InSystemMode st)
           ; CRetPost_Cases: Post_UnwindStackReturnOk tid st_init st \/
-                            ThreadDeadOk st
+                            (~ UnwindPossible st_init /\ ThreadDeadOk st)
           ; CRetPost_OnlyStackChanged: NonStackMemPreserved config tid (mem st_init) (mem st)
           }.
 

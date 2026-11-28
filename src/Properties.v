@@ -555,42 +555,8 @@ Module Configuration.
       Definition AddrsInSwitcherFootprint (config: Config) (addr: list Addr) :=
         forall a, In a addr -> AddrInCompartment config (switcherIdx config) a.
 
-      Ltac saturate_footprints := 
-        repeat match goal with
-          | H: nth_error (configThreads _) _ = Some ?thread,
-              H1: In ?addr (stackFootprint ?thread) |- _ =>
-              let H' := fresh H1 "footprint" in 
-              learn_hyp (threadInConfigFootprint _ _ _ _ H H1) as H'
-          | H: nth_error (configCompartments _) _ = Some ?comp,
-              H1: In ?addr (compartmentFootprint ?comp) |- _ =>
-              let H' := fresh H1 "footprint" in 
-              learn_hyp (compartmentInConfigFootprint _ _ _ _ H H1) as H'
-          | H: nth_error (configCompartments _) _ = Some ?comp,
-              H1: In ?addr (exportTableFootprint ?comp) |- _ =>
-              let H' := fresh H1 "footprint" in 
-              learn_hyp (exportTableInConfigFootprint _ _ _ _ H H1) as H'
-          end.     
 
 
-      (* TODO: add MMIO and shared objects *)
-      Lemma uniqueInitialProvenance:
-        forall config addr prov1 prov2,
-          WFConfig config ->
-          AddrHasProvenance config addr prov1 ->
-          AddrHasProvenance config addr prov2 ->
-          prov1 = prov2.
-      Proof.
-        intros * WFConfig hprov1 hprov2.
-        destruct WFConfig.
-        inv hprov1; inv hprov2; auto; saturate_footprints;
-        repeat match goal with
-        | |- ?x _ = ?x _ => f_equal
-        | |- Provenance_Stack _ = Provenance_Compartment _ => exfalso
-        | |- Provenance_Compartment _ = Provenance_Stack _ => exfalso
-        | |- Provenance_Stack _ = Provenance_Library _ => exfalso
-        end.                                                                    
-        all: destruct_products; simplify_Separated; saturate_list; try lia.
-      Qed.
 
       Lemma InvariantInitial :
         forall config m,
@@ -698,6 +664,51 @@ Module Configuration.
 
   End WithContext. 
   Hint Resolve Inv_curThread : invariants.
+
+  (* Learn, for each address known to be in a stack, compartment, or
+     export-table footprint, which entry of ConfigFootprints it is in.
+     Defined outside the section so later modules can use it. *)
+  Ltac saturate_footprints := 
+    repeat match goal with
+      | H: nth_error (configThreads _) _ = Some ?thread,
+          H1: In ?addr (stackFootprint ?thread) |- _ =>
+          let H' := fresh H1 "footprint" in 
+          learn_hyp (threadInConfigFootprint _ _ _ _ H H1) as H'
+      | H: nth_error (configCompartments _) _ = Some ?comp,
+          H1: In ?addr (compartmentFootprint ?comp) |- _ =>
+          let H' := fresh H1 "footprint" in 
+          learn_hyp (compartmentInConfigFootprint _ _ _ _ H H1) as H'
+      | H: nth_error (configCompartments _) _ = Some ?comp,
+          H1: In ?addr (exportTableFootprint ?comp) |- _ =>
+          let H' := fresh H1 "footprint" in 
+          learn_hyp (exportTableInConfigFootprint _ _ _ _ H H1) as H'
+      end.
+
+  Section Provenance.
+    Context [ISA: ISA_params].
+    Context {machineTypeParams: MachineTypeParams}.
+    Context {capEncodeDecode: CapEncodeDecode}.
+
+    (* TODO: add MMIO and shared objects *)
+    Lemma uniqueInitialProvenance:
+      forall config addr prov1 prov2,
+        WFConfig config ->
+        AddrHasProvenance config addr prov1 ->
+        AddrHasProvenance config addr prov2 ->
+        prov1 = prov2.
+    Proof.
+      intros * WFConfig hprov1 hprov2.
+      destruct WFConfig.
+      inv hprov1; inv hprov2; auto; saturate_footprints;
+      repeat match goal with
+      | |- ?x _ = ?x _ => f_equal
+      | |- Provenance_Stack _ = Provenance_Compartment _ => exfalso
+      | |- Provenance_Compartment _ = Provenance_Stack _ => exfalso
+      | |- Provenance_Stack _ = Provenance_Library _ => exfalso
+      end.                                                                    
+      all: destruct_products; simplify_Separated; saturate_list; try lia.
+    Qed.
+  End Provenance.
 End Configuration.
 
 (* This module describes the pre- and post-conditions of the switcher
@@ -840,7 +851,7 @@ Module SwitcherProperty.
 
       (* TODO: move these under Configuration and prove they are inductively preserved. *)
       Record UserModeInvariants (meta: InitialThreadMetadata) (t: Thread) : Prop :=
-      { UserInv_MTCC : t.(thread_systemState).(thread_mepcc) = MTCC
+      { UserInv_MTCC : t.(thread_systemState).(thread_mtcc) = MTCC
       ; UserInv_TrustedStack : ValidTrustedStack config t.(thread_systemState).(thread_trustedStack)
       }.    
       
@@ -877,12 +888,16 @@ Module SwitcherProperty.
 
         Definition SWITCHER_SEALED_ARG_REG := rf_t1.
 
-        (* TODO: constrain spill slot appropriately, or generalize. *)
+        (* TODO: generalize the spill layout. *)
         Class SWITCHER_PARAMS (rf: ConcreteRf) :=
-          { SPILL_SLOT_cs0 : nat; (* < 4 *)
-            SPILL_SLOT_cs1 : nat; (* < 4 *)
-            SPILL_SLOT_pcc : nat; (* < 4 *)
-            SPILL_SLOT_cgp : nat; (* < 4 *)
+          { SPILL_SLOT_cs0 : nat;
+            SPILL_SLOT_cs1 : nat;
+            SPILL_SLOT_pcc : nat;
+            SPILL_SLOT_cgp : nat;
+            (* The four spill slots are distinct and fit in the spill area
+               (SPILL_SLOT_SIZE = 4 capabilities). *)
+            SPILL_SLOTS_distinct: NoDup [SPILL_SLOT_cs0; SPILL_SLOT_cs1; SPILL_SLOT_pcc; SPILL_SLOT_cgp];
+            SPILL_SLOTS_inRange: Forall (fun k => k < 4) [SPILL_SLOT_cs0; SPILL_SLOT_cs1; SPILL_SLOT_pcc; SPILL_SLOT_cgp];
             STACK_ENTRY_RESERVED_SPACE: nat;
             zeroByte: Byte;
             compartmentFailValue: list Byte;
@@ -1470,7 +1485,8 @@ Module SwitcherProperty.
           (* For all sequences of thread steps, the thread stays in 
              system mode until it returns to user mode with the stated postcondition.
              - Alternatively, we can say the thread's PCC points to the switcher/scheduler region.
-             - TODO: liveness?
+             - Liveness: `until` is inductive, so every path must reach an
+               ending; which ending is fixed by the state at entry.
            *)
           Definition ExceptionHandlerOk :=
            forall tid init,
@@ -2275,22 +2291,6 @@ Module CompartmentIsolationValidation.
       Abbreviation SameThreadStep := (SameThreadStep fetchAddrs decode pccNotInBounds).
       Abbreviation MachineStep := (MachineStep fetchAddrs decode pccNotInBounds).
 
-      (* TODO: duplicated *)
-      Ltac saturate_footprints := 
-       repeat match goal with
-              | H: nth_error (configThreads _) _ = Some ?thread,
-                H1: In ?addr (stackFootprint ?thread) |- _ =>
-                  let H' := fresh H1 "footprint" in 
-                  learn_hyp (threadInConfigFootprint _ _ _ _ H H1) as H'
-              | H: nth_error (configCompartments _) _ = Some ?comp,
-              H1: In ?addr (compartmentFootprint ?comp) |- _ =>
-                  let H' := fresh H1 "footprint" in 
-                  learn_hyp (compartmentInConfigFootprint _ _ _ _ H H1) as H'
-              | H: nth_error (configCompartments _) _ = Some ?comp,
-              H1: In ?addr (exportTableFootprint ?comp) |- _ =>
-                  let H' := fresh H1 "footprint" in 
-                  learn_hyp (exportTableInConfigFootprint _ _ _ _ H H1) as H'
-         end.
 
             
       Ltac saturate_invariants :=

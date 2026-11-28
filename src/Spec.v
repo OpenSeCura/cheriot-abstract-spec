@@ -918,7 +918,7 @@ Module CHERIoTValidation.
                                    | Perm.Sealing => d.(SE)
                                    | Perm.Unsealing => d.(US)
                                    end)
-                    [Perm.Exec;Perm.System;Perm.Load;Perm.Cap;Perm.Sealing;Perm.Unsealing];
+                    [Perm.Exec;Perm.System;Perm.Load;Perm.Store;Perm.Cap;Perm.Sealing;Perm.Unsealing];
       capCanStore := if d.(SL) then [Local;NonLocal] else [NonLocal];
       capCanBeStored := if d.(GL) then [Local;NonLocal] else [Local];
       capSealingKeys := [c.(addr)];
@@ -933,7 +933,7 @@ Module CHERIoTValidation.
                                        | Perm.Sealing => true
                                        | Perm.Unsealing => true
                                        end)
-                        [Perm.Exec;Perm.System;Perm.Load;Perm.Cap;Perm.Sealing;Perm.Unsealing];
+                        [Perm.Exec;Perm.System;Perm.Load;Perm.Store;Perm.Cap;Perm.Sealing;Perm.Unsealing];
       capKeepCanStore := [Local;NonLocal];
       capKeepCanBeStored := if d.(LG) then [Local;NonLocal] else [Local];
       capCursor := N.to_nat c.(addr) |}.

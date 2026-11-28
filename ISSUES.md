@@ -26,3 +26,21 @@ fault is detected, not where the caller made the call.
 (in thread state, as an exception records `mepcc`), and report that. This
 also gives the switcher a trustworthy record of the caller that does not
 depend on `ra`.
+
+## Calls and returns need to be reworked again
+
+**Where:** `src/Spec.v`, `WfCallSentryInst` and `WfRetSentryInst`; the
+switcher's call and return contracts in `src/Properties.v`.
+
+**Problem.** The call and return instructions are not symmetric, and the
+switcher contracts lean on conventions the ISA does not enforce:
+
+- A call through an unsealed capability is a plain jump (interrupt status
+  unchanged), but a return through an unsealed capability always traps: a
+  return needs a return sentry to know which interrupt status to install.
+- The ISA lets a call link into any register, or none, so `ra` at the
+  switcher's entry is whatever the caller left there. The switcher has to
+  check it, and tail calls depend on passing `ra` on unchanged.
+- Nothing records the call site (see the faulting-PCC issue above).
+
+These should be reworked together.

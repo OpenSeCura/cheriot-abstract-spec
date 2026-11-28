@@ -450,8 +450,7 @@ Section Machine.
 
       Section UpdatedMemSame.
         Variable m1' m2': FullMemory.
-        (* TODO: Are the UpdatedMemSame conditions all wrong?
-           Should they be detected a-priori instead of checking equality of updates *)
+        (* Wherever either run changed memory, the two new memories agree. *)
         Definition UpdatedDataSame :=
           forall a, (readByte m1' a <> readByte m1 a \/ readByte m2' a <> readByte m2 a) ->
                     readByte m1' a = readByte m2' a.
@@ -571,7 +570,9 @@ Section Machine.
               e1 = e2
           | _, _ => False
           end.
-      Definition WfCallSentryInst (src: RegIdx) (optLink: option RegIdx):= forall rf pcc ints mem,
+      (* instLen is the call instruction's length in bytes: the link
+         register gets a return sentry to the instruction after it. *)
+      Definition WfCallSentryInst (src: RegIdx) (optLink: option RegIdx) (instLen: nat) := forall rf pcc ints mem,
           ValidRf rf ->
           src < ISA_NREGS /\
           (forall link, optLink = Some link -> link < ISA_NREGS) /\
@@ -594,13 +595,11 @@ Section Machine.
              match optLink with
              | Some link =>
                  (forall idx, idx <> link -> nth_error rf' idx = nth_error rf idx)
-                 /\ (exists linkCap,
-                        nth_error rf' link = Some (inl linkCap)
-                        /\ RestrictUnsealed pcc (setCapSealed linkCap None) (* TODO: Check correctness *)
-                        /\ linkCap.(capSealed) = Some (inl (if ints is InterruptsEnabled
-                                                            then RetEnableInterrupt
-                                                            else RetDisableInterrupt))
-                        /\ In Perm.Exec linkCap.(capPerms))
+                 /\ nth_error rf' link =
+                      Some (inl (setCapSealed (setCapCursor pcc (pcc.(capCursor) + instLen))
+                                              (Some (inl (if ints is InterruptsEnabled
+                                                          then RetEnableInterrupt
+                                                          else RetDisableInterrupt)))))
              | None => rf' = rf
              end
           | Exn _ => True
@@ -634,7 +633,7 @@ Section Machine.
                 match src_cap.(capSealed) with
                 | Some (inl RetEnableInterrupt) => ints' = InterruptsEnabled
                 | Some (inl RetDisableInterrupt) => ints' = InterruptsDisabled
-                | _ => False (* TODO: if we want to support unsealed returns, how do we do it (we don't have ints)? *)
+                | _ => False
                 end /\
                 pcc' = setCapSealed src_cap None)
           | Exn e => True
@@ -660,8 +659,8 @@ Section Machine.
 
     Inductive Inst :=
     | Inst_General generalInst (wf: WfGeneralInst generalInst)
-    | Inst_Call (srcReg: RegIdx) (optLink: option RegIdx) callSentryInst
-                (wf: WfCallSentryInst callSentryInst srcReg optLink)
+    | Inst_Call (srcReg: RegIdx) (optLink: option RegIdx) (instLen: nat) callSentryInst
+                (wf: WfCallSentryInst callSentryInst srcReg optLink instLen)
     | Inst_Ret (srcReg: RegIdx) retSentryInst (wf: WfRetSentryInst retSentryInst srcReg)
     | Inst_Exn exnInst (wf: WfExnInst exnInst).
 
@@ -715,7 +714,7 @@ Section Machine.
               | Ok (uc', sc') => ((uc', sc'), Ev_General)
               | Exn e => exceptionState e
               end
-          | Inst_Call src optLinkReg callSentryInst wf =>
+          | Inst_Call src optLinkReg instLen callSentryInst wf =>
               match callSentryInst uc ints with
               | Ok (pcc', rf', ints') =>
                    (((Build_UserThreadState rf' pcc', mem), (sts, ints')), Ev_Call pcc' rf' ints')
@@ -921,11 +920,15 @@ Module CHERIoTValidation.
                         | 3 => Some (inl CallEnableInterrupt)
                         | 4 => Some (inl RetDisableInterrupt)
                         | 5 => Some (inl RetEnableInterrupt)
-                        | (* 6 & 7 *) _ => None (* TODO: capSentry ⊆ capSealed *)
+                        (* 6 & 7 are reserved: sealed with their architectural otype,
+                           so only a cap holding that key can unseal them. *)
+                        | _ => Some (inr c.(otype))
                         end
                    else match c.(otype) with
                         | 0 => None
-                        | _ => Some (inr c.(otype))
+                        (* Data otypes are architecturally 9-15 (the field plus 8),
+                           matching the sealing keys, which are addresses. *)
+                        | _ => Some (inr (c.(otype) + 8))
                         end;
       capPerms := filter (fun p => match p with
                                    | Perm.Exec => d.(EX)

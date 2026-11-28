@@ -719,8 +719,8 @@ Section WithContext.
         + apply ReachableCaps_app. auto.
     Qed.
     Lemma callSentryOkCommon:
-      forall callSentryInst srcReg optLink userSt mem istatus pcc' rf' istatus',
-        WfCallSentryInst callSentryInst srcReg optLink ->
+      forall callSentryInst srcReg optLink instLen userSt mem istatus pcc' rf' istatus',
+        WfCallSentryInst callSentryInst srcReg optLink instLen ->
         callSentryInst (userSt, mem) istatus = Ok (pcc', rf', istatus') ->
         ValidRf (thread_rf userSt) ->
         ValidRf rf' /\

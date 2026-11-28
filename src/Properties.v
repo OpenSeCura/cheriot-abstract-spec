@@ -603,7 +603,7 @@ Module Configuration.
                 | H: WfGeneralInst ?generalInst,
                   H1: ?generalInst _ _ = Ok _ |- ValidRf _ =>
                     eapply generalInstOkCommon with (1 := H) (2 := H1); by (eauto with invariants)
-                | H: WfCallSentryInst ?callSentryInst _ _ ,
+                | H: WfCallSentryInst ?callSentryInst _ _ _ ,
                   H1: ?callSentryInst _ _ = Ok _ |- ValidRf _ =>
                     eapply callSentryOkCommon with (1 := H) (2 := H1); by (eauto with invariants)
                 end; eauto with invariants.
@@ -979,14 +979,6 @@ Module SwitcherProperty.
 
         (* The switcher depends only on the thread's stack and
            read-only memory (switcher's code and export tables).
-
-           TODO: in the RTOS, the switcher calls the scheduler, which
-           is outside the switcher's code region. We could consider
-           relaxing the below and make it depend on the stack and all
-           read-only memory (but the switcher's behavior should not be
-           affected by other compartment's read-only
-           memory). Alternatively, we could special case the
-           scheduler.
          *)
         Definition SwitcherMemEquivAtThread (tid: nat) (mem1 mem2: FullMemory) : Prop :=
           MemEquivalentAtThread config tid mem1 mem2 /\
@@ -2215,9 +2207,9 @@ Module CompartmentIsolationValidation.
       Qed.
 
       Lemma WfCallSentryInst_CapsReached :
-        forall callSentryInst srcReg optLink userCtx mem istatus pcc' rf' istatus',
+        forall callSentryInst srcReg optLink instLen userCtx mem istatus pcc' rf' istatus',
         ValidRf (thread_rf userCtx) ->
-        WfCallSentryInst callSentryInst srcReg optLink ->
+        WfCallSentryInst callSentryInst srcReg optLink instLen ->
         isSealed (thread_pcc userCtx) = false ->
         callSentryInst (userCtx, mem) istatus = Ok(pcc', rf', istatus') ->
         ReachableViaCallRet (capsOfUserTS userCtx) (pcc' :: capsOfRf rf'). 
@@ -2226,7 +2218,7 @@ Module CompartmentIsolationValidation.
         intros * hrf hwf hpcc_unsealed hcall * hin'.
         match goal with
         | H: ?callSentryInst ?userCtx ?istatus = Ok (?pcc', ?rf', ?istatus'),
-            H1: WfCallSentryInst ?callSentryInst ?srcReg ?optLink |- _ =>
+            H1: WfCallSentryInst ?callSentryInst ?srcReg ?optLink ?instLen |- _ =>
             cbv[WfCallSentryInst] in *;
             specialize H1 with (rf := thread_rf (fst userCtx))
                                (pcc := thread_pcc (fst userCtx))
@@ -2249,9 +2241,15 @@ Module CompartmentIsolationValidation.
             rewrite In_iff_nth_error in H. destruct_products.
             fold (CapOrBytes) in *.
             destruct (PeanoNat.Nat.eq_dec n n0); subst; option_simpl.
-            * inv H. right. left. exists (thread_pcc userCtx); split_and?; auto.
+            * inv H. right. left. exists (thread_pcc userCtx); split_and?.
               { left; auto. }
-              { cbv [isSentry]. by simpl_match. }
+              { auto. }
+              { (* The link is the PCC with a new cursor: a restriction of it. *)
+                rewrite setCapSealed_inv.
+                constructor; cbv[SealEq Subset]; cbn; auto.
+                cbv[isSealed] in hpcc_unsealed.
+                destruct (capSealed (thread_pcc userCtx)); congruence. }
+              { cbv[isSentry setCapSealed]; cbn. reflexivity. }
             * left. right.
               match goal with
               | H: forall _, _ <> _ -> nth_error _ _ = nth_error _ _ |- _ =>
